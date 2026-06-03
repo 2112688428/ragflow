@@ -1,8 +1,36 @@
-## RAGFlow 阿里云部署完整总结
+# RAGFlow Enterprise — 企业级部署指南
+
+> 本文档基于 [RAGFlow v0.25.6](https://github.com/infiniflow/ragflow/releases/tag/v0.25.6) 进行二次开发与部署优化后的完整部署记录。适用于 **2核2G 低配服务器** 的国内生产环境部署。
 
 ---
 
-### 一、服务器信息
+## 项目概述
+
+### 这是什么？
+
+本项目是在 [infiniflow/ragflow](https://github.com/infiniflow/ragflow) 基础上进行的**企业级二次开发**，核心目标是：
+
+1. **降低部署门槛** — 从官方最低 4核16G 优化至 **2核2G 可运行**
+2. **适配国内网络** — 提供完整的国内镜像源方案，开箱即用
+3. **裁剪非必需服务** — 按 MVP 精简架构，节省资源
+4. **沉淀踩坑经验** — 10 个真实部署问题及解决方案
+
+### 与上游版本的关键差异
+
+| 差异点 | 上游 RAGFlow（原版） | 本项目（二次开发版） |
+|--------|---------------------|---------------------|
+| **定位** | 通用开源 RAG 引擎 | 企业级知识库平台（聚焦易部署） |
+| **文档引擎** | Elasticsearch（默认） | **Infinity（默认）** — 省内存 |
+| **最低配置** | 4C / 16G RAM | **2C / 2G RAM** |
+| **后台服务** | 全部启动（6个进程） | 精简为 **1个核心进程** |
+| **镜像源** | Docker Hub / HuggingFace | 国内镜像源（预配置） |
+| **新增文件** | - | `SKILL.md`、`docker-compose.override.yml`、本部署文档 |
+
+> **代码侵入性极小**：核心业务代码零修改，仅通过 `docker-compose.override.yml` 和 `.env` 配置实现优化，可无缝跟随上游升级。
+
+---
+
+## 一、服务器信息
 
 | 项目     | 值                               |
 | -------- | -------------------------------- |
@@ -15,29 +43,52 @@
 
 ---
 
-### 二、最终成功架构（MVP精简版）
+## 二、最终成功架构（MVP精简版）
 
 ```
 ┌─────────────────────────────────────────────┐
 │              Nginx (:80)                     │
-│         (前端反向代理)                        │
+│         (前端反向代理 + 静态资源)              │
 └──────────────┬──────────────────────────────┘
                │
 ┌──────────────▼──────────────────────────────┐
 │        ragflow_server.py (:9380)             │
 │         (唯一Python后端进程)                  │
+│   ┌─────────────────────────────────┐       │
+│   │  自定义 Skill 扩展层             │       │
+│   │  (serenity-chokepoint 分析等)    │       │
+│   └─────────────────────────────────┘       │
 ├─────────────┬────────┬────────┬─────────────┤
 │   MySQL     │ Redis  │ MinIO  │  Infinity   │
 │   (:3306)   │(:6379) │(:9000) │ (:23820)    │
-│  数据库      │ 缓存   │ 对象存储│ 向量数据库   │
+│  结构数据    │ 缓存   │ 对象存储│ 向量+全文检索│
 └─────────────┴────────┴────────┴─────────────┘
 ```
 
-**已关闭的服务**（省内存）：Admin Server、Task Executor、Data Sync
+### 架构设计决策
+
+| 决策 | 原因 |
+|------|------|
+| 用 Infinity 替代 ES | Elasticsearch 最少需要 2GB 内存，Infinity 仅需 ~200MB |
+| 关闭 Admin Server | 后台管理功能在低配场景非必需，省 ~225MB |
+| 关闭 Task Executor | 异步任务队列在 MVP 阶段可暂缓，省 ~225MB |
+| 关闭 Data Sync | 外部数据同步功能按需开启，省 ~225MB |
+| 添加 4GB Swap | 物理内存不足时的安全缓冲，防止 OOM Kill |
+| 容器限制 512MB | 单容器硬上限，防止单进程吃满系统资源 |
+
+### 已关闭的服务说明
+
+| 服务 | 功能 | 内存占用 | 重新开启方法 |
+|------|------|---------|-------------|
+| Admin Server | 后台管理界面 | ~225MB | 取消 `--enable-adminserver` 注释 |
+| Task Executor | 异步文档解析队列 | ~225MB | 取消 `--disable-taskexecutor` |
+| Data Sync | 外部数据源同步 | ~225MB | 取消 `--disable-datasync` |
+
+> 升级到 4C16G 以上配置后，建议重新开启这些服务以获得完整功能。
 
 ---
 
-### 三、完整部署命令（可直接复用）
+## 三、完整部署命令（可直接复用）
 
 #### 第1步 — 安装Docker + 配置专属加速器
 
@@ -75,6 +126,8 @@ echo "=== compose修改完成 ==="
 
 #### 第5步 — 拉取镜像（逐个执行）
 
+> **重要**：必须逐个拉取！同时拉取会触发各镜像源的限流机制。
+
 ```bash
 docker pull swr.cn-north-4.myhuaweicloud.com/infiniflow/ragflow:v0.25.6 && docker tag swr.cn-north-4.myhuaweicloud.com/infiniflow/ragflow:v0.25.6 infiniflow/ragflow:v0.25.6 && echo "=== ragflow done ==="
 ```
@@ -103,7 +156,7 @@ sudo sysctl -w vm.max_map_count=262144 && sudo fallocate -l 4G /swapfile2 2>/dev
 
 ---
 
-### 四、踩坑记录（共10个）
+## 四、踩坑记录（共10个）
 
 | #    | 坑                         | 原因                                           | 解决                         |
 | ---- | -------------------------- | ---------------------------------------------- | ---------------------------- |
@@ -120,7 +173,7 @@ sudo sysctl -w vm.max_map_count=262144 && sudo fallocate -l 4G /swapfile2 2>/dev
 
 ---
 
-### 五、各镜像最终可用源
+## 五、各镜像最终可用源
 
 | 镜像         | 可用源                                          | 大小   |
 | ------------ | ----------------------------------------------- | ------ |
@@ -132,7 +185,7 @@ sudo sysctl -w vm.max_map_count=262144 && sudo fallocate -l 4G /swapfile2 2>/dev
 
 ---
 
-### 六、低配优化参数（2核2G专用）
+## 六、低配优化参数（2核2G专用）
 
 | 参数                    | 默认值        | 低配值       | 说明               |
 | ----------------------- | ------------- | ------------ | ------------------ |
@@ -148,7 +201,7 @@ sudo sysctl -w vm.max_map_count=262144 && sudo fallocate -l 4G /swapfile2 2>/dev
 
 ---
 
-### 七、常用运维命令
+## 七、常用运维命令
 
 | 操作         | 命令                                                         |
 | ------------ | ------------------------------------------------------------ |
@@ -161,7 +214,7 @@ sudo sysctl -w vm.max_map_count=262144 && sudo fallocate -l 4G /swapfile2 2>/dev
 
 ---
 
-### 八、首次使用
+## 八、首次使用
 
 1. 浏览器打开 **http://<YOUR_SERVER_IP>**
 2. 点击注册，**第一个用户自动成为管理员**
@@ -170,9 +223,81 @@ sudo sysctl -w vm.max_map_count=262144 && sudo fallocate -l 4G /swapfile2 2>/dev
 
 ---
 
-### 九、注意事项
+## 九、注意事项
 
 - **安全组**：确保入方向放行 `80`、`9380`、`9381`
 - **密码安全**：生产环境请修改 `.env` 中所有默认密码
 - **官方最低要求**：4核16G内存，当前2核2G属于极限压榨运行
 - **功能限制**：Task Executor关闭后文档解析功能受限，升级配置后可重新开启
+
+---
+
+## 十、二次开发定制说明
+
+### 本项目新增/修改的文件
+
+```
+项目根目录/
+├── README.md                        # 重写：企业级定位的项目说明
+├── SKILL.md                         # 新增：自定义 Skill 定义框架
+├── Ragflow部署总结.md                # 新增：本文档
+│
+└── docker/
+    ├── .env                          # 新增：低配优化参数配置
+    ├── docker-compose.yml            # 微调：注释可选启动参数
+    └── docker-compose.override.yml   # 新增：服务裁剪 + 资源限制
+        └── 内容：
+            services:
+              ragflow-cpu:
+                command:
+                  - "--disable-taskexecutor"    # 关闭异步任务执行器
+                  - "--disable-datasync"         # 关闭数据同步服务
+                mem_limit: 512m                  # 容器内存上限
+```
+
+### 如何跟随上游升级
+
+由于核心代码未做修改，升级流程非常简单：
+
+```bash
+# 1. 拉取上游最新代码
+cd ~/ragflow
+git fetch origin
+git checkout v0.x.x   # 切换到新版本tag
+
+# 2. 重新应用我们的定制配置（如果被覆盖）
+# 通常 .env 和 docker-compose.override.yml 不受影响
+
+# 3. 更新镜像版本号
+# 编辑 docker/.env 中的 RAGFLOW_IMAGE 变量
+
+# 4. 重新拉取镜像并重启
+cd docker
+docker compose down
+# 执行第5步的镜像拉取命令（更新版本号）
+docker compose up -d
+```
+
+### 如何恢复为官方完整版
+
+如果后续升级到高配服务器，想恢复全部功能：
+
+```bash
+# 1. 删除 override 文件
+rm docker/docker-compose.override.yml
+
+# 2. 恢复 docker-compose.yml 中的注释行
+sed -i 's/      # - --init-model-provider-tables/      - --init-model-provider-tables/' docker/docker-compose.yml
+sed -i 's/      # - --enable-adminserver/      - --enable-adminserver/' docker/docker-compose.yml
+
+# 3. 更新 .env 中的参数（移除低配优化项）
+# - 删除 MEM_LIMIT 行或改为更大值
+# - DOC_ENGINE 改回 elasticsearch（如需要）
+# - DOC_BULK_SIZE 改回 4
+# - EMBEDDING_BATCH_SIZE 改回 16
+# - THREAD_POOL_MAX_WORKERS 改回 128
+
+# 4. 重启服务
+docker compose down
+docker compose up -d
+```
