@@ -1,0 +1,27 @@
+# 名辉家具前端 Portal - Docker Compose (xiongpeng.cyou)
+# 使用: docker compose up -d --build
+
+services:
+  portal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: minghui-portal
+    ports:
+      - "80:80"
+    restart: unless-stopped
+    networks:
+      - minghui-network
+    environment:
+      - TZ=Asia/Shanghai
+      - NODE_ENV=production
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:80/"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+networks:
+  minghui-network:
+    driver: bridge
